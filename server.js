@@ -1,4 +1,4 @@
-// Ledger — small-business double-entry accounting app (internal use).
+// HtecBooks — small-business double-entry accounting app (internal use).
 // Zero dependencies: Node 22+ (built-in node:sqlite + http).
 const http = require('node:http');
 const fs = require('node:fs');
@@ -6,7 +6,7 @@ const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
 
 const PORT = process.env.PORT || 3000;
-const DB_FILE = process.env.DB_FILE || path.join(__dirname, 'data', 'ledger.db');
+const DB_FILE = process.env.DB_FILE || path.join(__dirname, 'data', 'htecbooks.db');
 fs.mkdirSync(path.dirname(DB_FILE), { recursive: true });
 const db = new DatabaseSync(DB_FILE);
 db.exec('PRAGMA foreign_keys = ON');
@@ -358,7 +358,7 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(200, { 'Content-Type': MIME[path.extname(file)] || 'application/octet-stream' }); res.end(data);
   });
 });
-if (require.main === module) server.listen(PORT, () => console.log(`Ledger running at http://localhost:${PORT}`));
+if (require.main === module) server.listen(PORT, () => console.log(`HtecBooks running at http://localhost:${PORT}`));
 module.exports = { server, db };
 
 // ---------- default chart of accounts ----------

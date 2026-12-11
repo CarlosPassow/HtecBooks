@@ -1,4 +1,4 @@
-// Ledger front-end: vanilla JS single-page app.
+// HtecBooks front-end: vanilla JS single-page app.
 const $ = (s, el = document) => el.querySelector(s);
 const app = $('#app');
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -322,14 +322,14 @@ views.settings = async () => {
     <div class="grid2"><label>Currency (ISO code)<input name="currency" value="${esc(settings.currency)}" maxlength="3"></label>
     <label>Default sales tax %<input name="default_tax_rate" type="number" step="0.001" value="${esc(settings.default_tax_rate || 0)}"></label></div>
     <div class="actions"><button class="primary">Save</button></div></form>
-    <div class="card" style="max-width:560px"><b>Backup</b><p class="muted">All data lives in <code>data/ledger.db</code> (SQLite). Copy that file to back up, or download a JSON export.</p>
-    <a class="btn" href="/api/export" download="ledger-export.json">Download JSON export</a></div>`;
+    <div class="card" style="max-width:560px"><b>Backup</b><p class="muted">All data lives in <code>data/htecbooks.db</code> (SQLite). Copy that file to back up, or download a JSON export.</p>
+    <a class="btn" href="/api/export" download="htecbooks-export.json">Download JSON export</a></div>`;
   $('#f').onsubmit = guard(async (e) => { e.preventDefault(); await api('/settings', { method: 'PUT', body: formData(e.target) }); await boot(); toast('Settings saved'); });
 };
 
 async function boot() {
   settings = { ...settings, ...(await api('/settings')) };
-  $('#brand').textContent = settings.company_name || 'Ledger';
-  document.title = `${settings.company_name} · Ledger`;
+  $('#brand').textContent = settings.company_name || 'HtecBooks';
+  document.title = `${settings.company_name} · HtecBooks`;
 }
 boot().then(route);

@@ -1,5 +1,5 @@
 // Run: npm test   — exercises the API against a throwaway database.
-process.env.DB_FILE = require('node:path').join(require('node:os').tmpdir(), `ledger-test-${Date.now()}.db`);
+process.env.DB_FILE = require('node:path').join(require('node:os').tmpdir(), `htecbooks-test-${Date.now()}.db`);
 const assert = require('node:assert');
 const { test } = require('node:test');
 const { server } = require('../server.js');

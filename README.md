@@ -1,4 +1,4 @@
-# Ledger
+# HtecBooks
 
 A self-hosted, double-entry bookkeeping app for internal use: invoices, bills, expenses,
 chart of accounts, journal entries and financial reports.
@@ -13,7 +13,7 @@ PORT=8080 npm start  # another port
 npm test             # accounting tests against a temporary database
 ```
 
-Data is stored in `data/ledger.db` (SQLite). Back up by copying that file
+Data is stored in `data/htecbooks.db` (SQLite). Back up by copying that file
 (or set `DB_FILE=/path/to/file.db`). Settings → *Download JSON export* also dumps everything.
 
 ## Features
@@ -39,7 +39,7 @@ Every transaction posts a balanced journal entry; reports are computed only from
 | Expense | Expense account | Bank / credit card |
 
 Editing or deleting an invoice, bill or expense removes and re-posts its entry, so the
-ledger always matches the documents. Unbalanced entries are rejected.
+the books always match the documents. Unbalanced entries are rejected.
 
 **Getting started:** Settings (company name, currency) → post an opening-balance journal entry
 (Dr Checking, Cr Opening Balance Equity) → add customers/vendors → start invoicing.
