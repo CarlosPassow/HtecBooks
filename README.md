@@ -15,7 +15,7 @@ npm run backup       # safe copy of the database into backups/
 ```
 
 Configuration (email, Stripe, public address) goes in a `.env` file; see `.env.example`.
-**Installing on the office computer and putting it online: see [DEPLOY.md](DEPLOY.md).**
+**Installing on the Linux server (used from Windows PCs) and putting it online: see [DEPLOY.md](DEPLOY.md).**
 
 Data is stored in `data/htecbooks.db` (SQLite). Back up by copying that file
 (or set `DB_FILE=/path/to/file.db`). Settings → *Download JSON export* also dumps everything.
