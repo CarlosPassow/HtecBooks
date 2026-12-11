@@ -9,7 +9,8 @@ const money = (n) => { const v = Number(n || 0); const s = v.toLocaleString(unde
 
 async function api(path, opts = {}) {
   const res = await fetch('/api' + path, { method: opts.method || 'GET', headers: { 'Content-Type': 'application/json' }, body: opts.body ? JSON.stringify(opts.body) : undefined });
-  const data = await res.json();
+  const data = await res.json().catch(() => ({ error: `Server error (${res.status})` }));
+  if (res.status === 401 && !path.startsWith('/auth/')) { showLogin(); throw new Error('Please sign in'); }
   if (!res.ok) throw new Error(data.error || 'Request failed');
   return data;
 }
@@ -103,7 +104,10 @@ function docView(kind) {
     const d = await api(`/${kind}/${id}`);
     app.innerHTML = `<h1><a href="#/${kind}" class="btn">←</a> ${T} #${esc(d.number)} <span class="badge ${d.status}">${d.status}</span><span class="spacer"></span>
       ${d.balance > 0 ? `<button class="primary" id="pay">${isInv ? 'Receive payment' : 'Pay bill'}</button>` : ''}
-      <button id="edit">Edit</button><button onclick="window.print()">Print</button><button class="danger" id="del">Delete</button></h1>
+      ${isInv ? '<button id="send">Email to customer</button><button id="link">Copy payment link</button>' : ''}
+      ${d.imported ? '' : '<button id="edit">Edit</button>'}<button onclick="window.print()">Print</button><button class="danger" id="del">Delete</button></h1>
+      ${d.imported ? '<p class="muted">Open balance imported from QuickBooks.</p>' : ''}
+      ${isInv && d.sent_at ? `<p class="muted">Last emailed ${new Date(d.sent_at).toLocaleString()}</p>` : ''}
       <div class="card doc-print" id="printable">
         <div class="grid2"><div><b>${esc(settings.company_name)}</b><br><span class="muted">${esc(settings.company_address || '')}</span></div>
           <div style="text-align:right"><b style="font-size:20px">${T.toUpperCase()}</b><br>No. ${esc(d.number)}<br>Date: ${d.date}<br>Due: ${d.due_date}</div></div>
@@ -118,7 +122,28 @@ function docView(kind) {
       </div>
       <h2>Payments</h2><table><tr><th>Date</th><th>Account</th><th>Reference</th><th class="num">Amount</th></tr>
       ${d.payments.map((p) => `<tr><td>${p.date}</td><td>${esc(p.account_name)}</td><td>${esc(p.reference)}</td><td class="num">${money(p.amount)}</td></tr>`).join('') || '<tr><td colspan=4 class="muted">No payments yet.</td></tr>'}</table>`;
-    $('#edit').onclick = guard(() => editDoc(kind, d));
+    if ($('#edit')) $('#edit').onclick = guard(() => editDoc(kind, d));
+    if (isInv) {
+      $('#link').onclick = guard(async () => {
+        const { url } = await api(`/invoices/${id}/link`);
+        try { await navigator.clipboard.writeText(url); toast('Payment link copied'); } catch { prompt('Payment link for the customer:', url); }
+      });
+      $('#send').onclick = guard(async () => {
+        const st = await api('/online/status');
+        const b = modal(`<h2>Email invoice #${esc(d.number)}</h2>
+          ${st.email ? '' : '<p class="neg">Email is not set up yet: see Settings → Online invoicing.</p>'}
+          ${st.stripe ? '' : '<p class="muted">Online payments are not set up, so the email will link to the invoice without a Pay button.</p>'}
+          <form><label>To<input name="to" value="${esc(d.party_email || '')}" required placeholder="customer@example.com"></label>
+          <label>Subject<input name="subject" value="Invoice #${esc(d.number)} from ${esc(settings.company_name)}"></label>
+          <label>Message<textarea name="message">Hello,
+
+Please find invoice #${esc(d.number)} for ${money(d.balance).replace(/<[^>]+>/g, '')}, due ${d.due_date}. You can view and pay it online using the link below.
+
+Thank you for your business.</textarea></label>
+          <div class="actions"><button type="button" onclick="closeModal()">Cancel</button><button class="primary">Send</button></div></form>`, true);
+        $('form', b).onsubmit = guard(async (e) => { e.preventDefault(); const r = await api(`/invoices/${id}/send`, { method: 'POST', body: formData(e.target) }); closeModal(); toast('Sent to ' + r.to); route(); });
+      });
+    }
     $('#del').onclick = guard(async () => { if (!confirm(`Delete this ${T.toLowerCase()} and its payments?`)) return; await api(`/${kind}/${id}`, { method: 'DELETE' }); location.hash = '#/' + kind; });
     if ($('#pay')) $('#pay').onclick = guard(async () => {
       const banks = (await api('/accounts')).filter((a) => a.subtype === 'Bank' || a.subtype === 'Credit Card');
@@ -323,13 +348,97 @@ views.settings = async () => {
     <label>Default sales tax %<input name="default_tax_rate" type="number" step="0.001" value="${esc(settings.default_tax_rate || 0)}"></label></div>
     <div class="actions"><button class="primary">Save</button></div></form>
     <div class="card" style="max-width:560px"><b>Backup</b><p class="muted">All data lives in <code>data/htecbooks.db</code> (SQLite). Copy that file to back up, or download a JSON export.</p>
-    <a class="btn" href="/api/export" download="htecbooks-export.json">Download JSON export</a></div>`;
+    <a class="btn" href="/api/export" download="htecbooks-export.json">Download JSON export</a></div>
+    <div class="card" style="max-width:560px" id="online"></div>
+    <div class="card" style="max-width:560px" id="users"></div>`;
+  const st = await api('/online/status');
+  const yes = (ok, t) => `<span class="badge ${ok ? 'Paid' : 'Overdue'}">${ok ? '✓' : '✕'}</span> ${t}`;
+  $('#online').innerHTML = `<b>Online invoicing</b><p class="muted">These are set in the <code>.env</code> file on the HtecBooks computer (see DEPLOY.md). Restart HtecBooks after changing it.</p>
+    <p>${yes(st.publicUrlSet, `Public address: <code>${esc(st.publicUrl)}</code>`)}</p>
+    <p>${yes(st.email, st.email ? `Email via ${esc(st.smtpHost)} as ${esc(st.emailFrom)}` : 'Email: add SMTP_USER and SMTP_PASS (IONOS mailbox)')}</p>
+    <p>${yes(st.stripe, st.stripe ? `Stripe connected (${st.stripeMode} mode)` : 'Stripe: add STRIPE_SECRET_KEY')}</p>
+    <p>${yes(st.webhook, st.webhook ? 'Stripe webhook secret set' : 'Stripe webhook: add STRIPE_WEBHOOK_SECRET (recommended, needed for bank/ACH payments)')}</p>
+    ${st.email ? '<form class="row" id="te"><input name="to" type="email" placeholder="you@htecmarine.com" style="flex:1" required><button>Send test email</button></form>' : ''}`;
+  if ($('#te')) $('#te').onsubmit = guard(async (e) => { e.preventDefault(); await api('/online/test-email', { method: 'POST', body: formData(e.target) }); toast('Test email sent'); });
+  const users = await api('/users');
+  $('#users').innerHTML = `<b>Users</b><table style="margin:8px 0">${users.map((u) => `<tr><td>${esc(u.username)}</td><td>${esc(u.name)}</td><td class="num">${u.id === me?.id ? '<span class="muted">you</span>' : `<button class="link danger" data-u="${u.id}">Remove</button>`}</td></tr>`).join('')}</table>
+    <div class="row"><button id="adduser">Add user</button><button id="chpw">Change my password</button><button id="logout">Sign out</button></div>`;
+  $('#users').querySelectorAll('[data-u]').forEach((x) => (x.onclick = guard(async () => { if (!confirm('Remove this user?')) return; await api('/users/' + x.dataset.u, { method: 'DELETE' }); route(); })));
+  $('#logout').onclick = guard(async () => { await api('/auth/logout', { method: 'POST', body: {} }); showLogin(); });
+  $('#adduser').onclick = () => {
+    const b = modal(`<h2>Add user</h2><form><label>Username<input name="username" required></label><label>Full name<input name="name"></label>
+      <label>Password (10+ characters)<input name="password" type="password" minlength="10" required></label>
+      <div class="actions"><button type="button" onclick="closeModal()">Cancel</button><button class="primary">Add</button></div></form>`, true);
+    $('form', b).onsubmit = guard(async (e) => { e.preventDefault(); await api('/users', { method: 'POST', body: formData(e.target) }); closeModal(); toast('User added'); route(); });
+  };
+  $('#chpw').onclick = () => {
+    const b = modal(`<h2>Change password</h2><form><label>Current password<input name="current" type="password" required></label>
+      <label>New password (10+ characters)<input name="password" type="password" minlength="10" required></label>
+      <div class="actions"><button type="button" onclick="closeModal()">Cancel</button><button class="primary">Change</button></div></form>`, true);
+    $('form', b).onsubmit = guard(async (e) => { e.preventDefault(); await api('/users/me/password', { method: 'POST', body: formData(e.target) }); closeModal(); toast('Password changed'); });
+  };
   $('#f').onsubmit = guard(async (e) => { e.preventDefault(); await api('/settings', { method: 'PUT', body: formData(e.target) }); await boot(); toast('Settings saved'); });
 };
+
+// ---------------- QuickBooks import ----------------
+views.import = async () => {
+  const log = await api('/import/log');
+  const steps = [
+    ['iif', '1. Lists: chart of accounts, customers, vendors', '.iif',
+      'In QuickBooks Desktop: <b>File → Utilities → Export → Lists to IIF Files</b>. Tick <i>Chart of Accounts</i>, <i>Customer List</i> and <i>Vendor List</i>, and save. Import this first.'],
+    ['journal', '2a. Balances, full history: Journal report', '.csv',
+      '<b>Reports → Accountant &amp; Taxes → Journal</b>. Set <i>Dates</i> to <b>All</b>, then <b>Excel → Create New Worksheet → Create a comma separated values (.csv) file</b>. Brings in every transaction, so all past reports match QuickBooks.'],
+    ['trial-balance', '2b. Or balances only: Trial Balance', '.csv',
+      'Use this <b>instead of 2a</b> to start fresh from a cut-over date. <b>Reports → Accountant &amp; Taxes → Trial Balance</b>, set the date (e.g. the last day of last month), export to .csv, and enter the same date below.'],
+    ['open-invoices', '3. Unpaid customer invoices: Open Invoices report', '.csv',
+      '<b>Reports → Customers &amp; Receivables → Open Invoices</b>, export to .csv. These become invoices you can email and get paid online. (Their amounts are already in the balances from step 2, so they are not posted again.)'],
+    ['unpaid-bills', '4. Unpaid vendor bills: Unpaid Bills Detail report', '.csv',
+      '<b>Reports → Vendors &amp; Payables → Unpaid Bills Detail</b>, export to .csv.'],
+  ];
+  app.innerHTML = `<h1>Import from QuickBooks Desktop</h1>
+    <p class="muted">Do the steps in order. Each import shows a preview first; nothing is saved until you confirm. Re-importing the same journal or open invoices skips what's already there.<br>
+    <b>Do step 2a or 2b, not both.</b> Best done on a fresh HtecBooks database, before entering anything by hand.</p>
+    ${steps.map(([k, t, ext, help]) => `<div class="card"><b>${t}</b><p class="muted" style="margin:6px 0 10px">${help}</p>
+      <form class="row" data-k="${k}"><input type="file" name="file" accept="${ext},.txt" required style="flex:1">
+      ${k === 'trial-balance' ? '<label>Cut-over date <input type="date" name="date" required></label>' : ''}<button class="primary">Preview</button></form></div>`).join('')}
+    <h2>Import history</h2><table><tr><th>When</th><th>Type</th><th>File</th><th>Result</th></tr>
+    ${log.map((l) => `<tr><td>${esc(l.at)}</td><td>${esc(l.kind)}</td><td>${esc(l.filename)}</td><td class="muted" style="font-size:12px">${esc(l.summary)}</td></tr>`).join('') || '<tr><td colspan=4 class="muted">Nothing imported yet.</td></tr>'}</table>`;
+  const describe = (s) => `<pre style="white-space:pre-wrap;background:#fafbfc;padding:10px;border-radius:6px;max-height:340px;overflow:auto">${esc(JSON.stringify(s, null, 2))}</pre>`;
+  app.querySelectorAll('form[data-k]').forEach((f) => (f.onsubmit = guard(async (e) => {
+    e.preventDefault();
+    const file = f.file.files[0]; const text = await file.text();
+    const body = { text, filename: file.name, date: f.date?.value };
+    const pre = await api('/import/' + f.dataset.k, { method: 'POST', body: { ...body, dryRun: true } });
+    const b = modal(`<h2>Preview: ${esc(file.name)}</h2><p>This is what will be imported:</p>${describe(pre.summary)}
+      <div class="actions"><button type="button" onclick="closeModal()">Cancel</button><button class="primary" id="go">Import</button></div>`);
+    $('#go', b).onclick = guard(async () => { const r = await api('/import/' + f.dataset.k, { method: 'POST', body }); closeModal(); toast('Imported'); route(); });
+  })));
+};
+
+// ---------------- sign-in ----------------
+let me = null;
+async function showLogin() {
+  const { setupNeeded } = await api('/auth/me');
+  document.body.classList.add('signed-out');
+  app.innerHTML = `<div class="card" style="max-width:380px;margin:60px auto"><h1>${setupNeeded ? 'Welcome to HtecBooks' : 'Sign in'}</h1>
+    ${setupNeeded ? '<p class="muted">Create the first administrator account.</p>' : ''}
+    <form id="lf"><label>Username<input name="username" autocomplete="username" required></label>
+    ${setupNeeded ? '<label>Full name<input name="name"></label>' : ''}
+    <label>Password${setupNeeded ? ' (10+ characters)' : ''}<input name="password" type="password" autocomplete="${setupNeeded ? 'new-password' : 'current-password'}" required></label>
+    <button class="primary" style="width:100%">${setupNeeded ? 'Create account' : 'Sign in'}</button></form></div>`;
+  $('#lf').onsubmit = guard(async (e) => {
+    e.preventDefault();
+    const r = await api(setupNeeded ? '/auth/setup' : '/auth/login', { method: 'POST', body: formData(e.target) });
+    me = r.user; document.body.classList.remove('signed-out'); await boot(); route();
+  });
+}
 
 async function boot() {
   settings = { ...settings, ...(await api('/settings')) };
   $('#brand').textContent = settings.company_name || 'HtecBooks';
   document.title = `${settings.company_name} · HtecBooks`;
 }
-boot().then(route);
+api('/auth/me').then(async (r) => {
+  if (!r.user) return showLogin();
+  me = r.user; await boot(); route();
+});

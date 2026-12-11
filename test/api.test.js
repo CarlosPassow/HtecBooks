@@ -1,17 +1,10 @@
 // Run: npm test   — exercises the API against a throwaway database.
-process.env.DB_FILE = require('node:path').join(require('node:os').tmpdir(), `htecbooks-test-${Date.now()}.db`);
+const { start } = require('./helpers');
 const assert = require('node:assert');
 const { test } = require('node:test');
-const { server } = require('../server.js');
 
 test('double-entry flows stay balanced', async () => {
-  await new Promise((r) => server.listen(0, r));
-  const base = `http://localhost:${server.address().port}/api`;
-  const call = async (p, method = 'GET', body) => {
-    const r = await fetch(base + p, { method, headers: { 'Content-Type': 'application/json' }, body: body && JSON.stringify(body) });
-    const j = await r.json(); if (!r.ok) throw new Error(j.error); return j;
-  };
-  const acc = Object.fromEntries((await call('/accounts')).map((a) => [a.code, a.id]));
+  const { server, call, acc } = await start();
   await call('/journal', 'POST', { date: '2026-01-01', memo: 'Opening', lines: [{ account_id: acc['1000'], debit: 10000 }, { account_id: acc['3900'], credit: 10000 }] });
   await assert.rejects(call('/journal', 'POST', { date: '2026-01-01', lines: [{ account_id: acc['1000'], debit: 5 }] }), /not balanced/);
 

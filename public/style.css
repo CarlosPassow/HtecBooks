@@ -64,3 +64,4 @@ label > input, label > select, label > textarea { margin-top:3px; color:var(--in
   .modal { position:static; background:none; padding:0; } .modal-box { box-shadow:none; padding:0; max-width:none; }
   body { background:#fff; } main { display:none; }
 }
+.signed-out .nav { display:none; }

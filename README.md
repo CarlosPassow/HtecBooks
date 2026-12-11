@@ -5,13 +5,17 @@ chart of accounts, journal entries and financial reports.
 
 ## Run
 
-Requires **Node.js 22.5+**. No `npm install` needed: there are no dependencies.
+Requires **Node.js 22.5+**.
 
 ```bash
-npm start            # http://localhost:3000
-PORT=8080 npm start  # another port
-npm test             # accounting tests against a temporary database
+npm install          # one dependency: nodemailer (email)
+npm start            # http://localhost:3000, then create the admin account
+npm test             # accounting, import and payment tests against temporary databases
+npm run backup       # safe copy of the database into backups/
 ```
+
+Configuration (email, Stripe, public address) goes in a `.env` file; see `.env.example`.
+**Installing on the office computer and putting it online: see [DEPLOY.md](DEPLOY.md).**
 
 Data is stored in `data/htecbooks.db` (SQLite). Back up by copying that file
 (or set `DB_FILE=/path/to/file.db`). Settings → *Download JSON export* also dumps everything.
@@ -24,6 +28,9 @@ Data is stored in `data/htecbooks.db` (SQLite). Back up by copying that file
 | **Purchases** | Vendors; bills and bill payments; direct expenses paid from bank or credit card |
 | **Accounting** | Editable chart of accounts with a sensible default list; manual journal entries (opening balances, depreciation, transfers); a register for every account with running balance |
 | **Reports** | Profit & Loss, Balance Sheet, Trial Balance, A/R aging, A/P aging; print or export to CSV |
+| **Online invoicing** | Email invoices from your IONOS mailbox; each invoice has a private link where the customer can view, print and pay by card or bank (Stripe). Payments, and Stripe's fee, are recorded automatically and a receipt is emailed |
+| **QuickBooks Desktop import** | Chart of accounts, customers, vendors (.IIF); full transaction history (Journal report) or opening balances (Trial Balance); open invoices and unpaid bills. Every import is previewed first |
+| **Users** | Sign-in required; add users, change passwords; repeated wrong passwords lock that login for 15 minutes |
 | **Dashboard** | Cash, receivables, payables, year-to-date net income, monthly income vs expenses chart |
 
 ## How the books work
@@ -37,6 +44,10 @@ Every transaction posts a balanced journal entry; reports are computed only from
 | Bill | Expense / asset account(s) | Accounts Payable |
 | Bill payment | Accounts Payable | Bank |
 | Expense | Expense account | Bank / credit card |
+| Online (Stripe) payment | Stripe Balance | Accounts Receivable |
+| Stripe fee | Bank Fees | Stripe Balance |
+
+When Stripe pays out to your bank, record a journal entry: Dr Checking, Cr Stripe Balance.
 
 Editing or deleting an invoice, bill or expense removes and re-posts its entry, so the
 the books always match the documents. Unbalanced entries are rejected.
@@ -46,5 +57,7 @@ the books always match the documents. Unbalanced entries are rejected.
 
 ## Not included (yet)
 
-User logins (run it on a trusted network or behind a VPN / reverse proxy with auth),
-bank feed import, payroll, inventory quantity tracking, multi-currency, emailing invoices.
+Bank feed import, payroll, inventory quantity tracking, multi-currency, user roles/permissions,
+PDF attachments on invoice emails (customers get a link instead), automatic payment reminders.
+QuickBooks items/products, estimates, sales receipts' item detail, attachments and payroll
+records are not imported (their accounting effect is, through the Journal report).

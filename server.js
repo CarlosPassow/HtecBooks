@@ -1,16 +1,18 @@
 // HtecBooks — small-business double-entry accounting app (internal use).
-// Zero dependencies: Node 22+ (built-in node:sqlite + http).
+// Node 22.5+ (built-in node:sqlite + http). Only dependency: nodemailer (email).
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
 
+loadEnvFile(path.join(__dirname, '.env'));
 const PORT = process.env.PORT || 3000;
 const DB_FILE = process.env.DB_FILE || path.join(__dirname, 'data', 'htecbooks.db');
 fs.mkdirSync(path.dirname(DB_FILE), { recursive: true });
 const db = new DatabaseSync(DB_FILE);
 db.exec('PRAGMA foreign_keys = ON');
 db.exec(fs.readFileSync(path.join(__dirname, 'schema.sql'), 'utf8'));
+migrate();
 seed();
 
 // ---------- helpers ----------
@@ -104,6 +106,7 @@ function saveDoc(kind, body, id) {
     const fields = [body[d.party], body.number || '', body.date, body.due_date || body.date, body.notes || '', taxRate, tax, round(total + tax)];
     if (id) {
       const ex = getDoc(kind, id);
+      if (ex.imported) bad('This was imported from QuickBooks as an open balance and cannot be edited. Record payments against it, or delete it.');
       if (round(total + tax) < ex.paid) bad('New total is less than amount already paid');
       run(`UPDATE ${d.table} SET ${d.party}=?, number=?, date=?, due_date=?, notes=?, tax_rate=?, tax=?, total=? WHERE id=?`, ...fields, id);
       run('DELETE FROM doc_items WHERE doc_type=? AND doc_id=?', kind, id);
@@ -129,7 +132,7 @@ function saveDoc(kind, body, id) {
 function deleteDoc(kind, id) {
   const d = DOCS[kind];
   tx(() => {
-    for (const p of all(`SELECT id FROM ${d.payTable} WHERE doc_id=?`, id)) unpost(`${kind}_payment`, p.id);
+    for (const p of all(`SELECT id FROM ${d.payTable} WHERE doc_id=?`, id)) { unpost(`${kind}_payment`, p.id); unpost('stripe_fee', p.id); }
     run(`DELETE FROM ${d.payTable} WHERE doc_id=?`, id);
     run('DELETE FROM doc_items WHERE doc_type=? AND doc_id=?', kind, id);
     unpost(kind, id);
@@ -145,8 +148,11 @@ function payDoc(kind, id, body) {
   if (amount > doc.balance) bad(`Amount exceeds balance due (${doc.balance})`);
   if (!body.account_id) bad('Choose a deposit / payment account');
   return tx(() => {
-    const pid = Number(run(`INSERT INTO ${d.payTable}(doc_id, date, amount, account_id, reference) VALUES (?,?,?,?,?)`,
-      id, body.date, amount, body.account_id, body.reference || '').lastInsertRowid);
+    if (!body.date) bad('Date is required');
+    const pid = Number(run(`INSERT INTO ${d.payTable}(doc_id, date, amount, account_id, reference${kind === 'invoice' ? ', stripe_ref' : ''}) VALUES (?,?,?,?,?${kind === 'invoice' ? ',?' : ''})`,
+      id, body.date, amount, body.account_id, body.reference || '', ...(kind === 'invoice' ? [body.stripe_ref ?? null] : [])).lastInsertRowid);
+    if (body.fee > 0) postJournal({ date: body.date, memo: `Stripe fee, invoice #${doc.number}`, source_type: 'stripe_fee', source_id: pid },
+      [{ account_id: accountByCode('6100'), debit: body.fee }, { account_id: Number(body.account_id), credit: body.fee }]);
     const control = accountByCode(d.control);
     const bank = Number(body.account_id);
     postJournal({ date: body.date, memo: `Payment ${kind === 'invoice' ? 'received for invoice' : 'made for bill'} #${doc.number}`, source_type: `${kind}_payment`, source_id: pid },
@@ -291,7 +297,7 @@ function deleteEntity(t, id) {
 
 // ---------- router ----------
 const routes = [];
-const on = (method, pattern, fn) => routes.push({ method, re: new RegExp('^' + pattern.replace(/:(\w+)/g, '(?<$1>[^/]+)') + '$'), fn });
+const on = (method, pattern, fn, opts = {}) => routes.push({ method, re: new RegExp('^' + pattern.replace(/:(\w+)/g, '(?<$1>[^/]+)') + '$'), fn, opts });
 
 for (const t of Object.keys(ENTITIES)) {
   on('GET', `/api/${t}`, () => all(`SELECT * FROM ${t} ORDER BY ${t === 'accounts' ? 'code' : 'name'}`));
@@ -336,36 +342,110 @@ on('GET', '/api/settings', () => Object.fromEntries(all('SELECT key, value FROM 
 on('PUT', '/api/settings', (p, b) => { for (const [k, v] of Object.entries(b)) run('INSERT OR REPLACE INTO settings(key,value) VALUES (?,?)', k, String(v)); return { ok: true }; });
 on('GET', '/api/export', () => Object.fromEntries(['settings', 'accounts', 'customers', 'vendors', 'invoices', 'bills', 'doc_items', 'payments', 'bill_payments', 'expenses', 'journal_entries', 'journal_lines'].map((t) => [t, all(`SELECT * FROM ${t}`)])));
 
-const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml' };
+// ---------- feature modules ----------
+// Each module gets the shared context and registers its own routes.
+const ctx = { db, all, get, run, tx, round, bad, HttpError, postJournal, unpost, accountByCode, getDoc, payDoc, on, raw,
+  setting: (k) => get('SELECT value FROM settings WHERE key=?', k)?.value,
+  publicUrl: () => (process.env.PUBLIC_URL || `http://localhost:${PORT}`).replace(/\/$/, '') };
+const auth = require('./lib/auth')(ctx);
+require('./lib/qb-import')(ctx);
+require('./lib/online')(ctx);
+
+// ---------- HTTP ----------
+// A handler returns a plain object (sent as JSON) or raw(status, body, headers).
+function raw(status, body, headers = {}) { return { __raw: true, status, body, headers }; }
+const MAX_BODY = 60 * 1024 * 1024;
+const SECURITY_HEADERS = { 'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Referrer-Policy': 'same-origin' };
+const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml' };
+
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
-  const send = (status, data) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(data)); };
-  if (url.pathname.startsWith('/api/')) {
-    const route = routes.find((r) => r.method === req.method && r.re.test(url.pathname));
-    if (!route) return send(404, { error: 'Not found' });
-    let body = {};
-    if (req.method === 'POST' || req.method === 'PUT') {
-      let raw = ''; for await (const c of req) raw += c;
-      try { body = raw ? JSON.parse(raw) : {}; } catch { return send(400, { error: 'Invalid JSON' }); }
-    }
-    try { send(200, route.fn(url.pathname.match(route.re).groups || {}, body, url.searchParams)); }
-    catch (e) { if (!e.status) console.error(e); send(e.status || 500, { error: e.message }); }
-    return;
+  const reply = (status, body, headers = {}) => {
+    res.writeHead(status, { ...SECURITY_HEADERS, ...headers });
+    res.end(body);
+  };
+  const json = (status, data) => reply(status, JSON.stringify(data), { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+  const route = routes.find((r) => r.method === req.method && r.re.test(url.pathname));
+  if (!route) {
+    if (url.pathname.startsWith('/api/')) return json(404, { error: 'Not found' });
+    return serveStatic(url.pathname, reply);
   }
-  const file = path.join(__dirname, 'public', path.normalize(url.pathname === '/' ? '/index.html' : url.pathname).replace(/^(\.\.[/\\])+/, ''));
-  fs.readFile(file.startsWith(path.join(__dirname, 'public')) ? file : '', (err, data) => {
-    if (err) { res.writeHead(404); return res.end('Not found'); }
-    res.writeHead(200, { 'Content-Type': MIME[path.extname(file)] || 'application/octet-stream' }); res.end(data);
-  });
+  try {
+    // Read the body (raw kept for Stripe signature checks).
+    const chunks = []; let size = 0;
+    for await (const c of req) { size += c.length; if (size > MAX_BODY) throw new HttpError(413, 'Upload too large'); chunks.push(c); }
+    req.rawBody = Buffer.concat(chunks).toString('utf8');
+    req.ip = (process.env.TRUST_PROXY ? String(req.headers['x-forwarded-for'] || '').split(',')[0].trim() : '') || req.socket.remoteAddress;
+    let body = {};
+    const ctype = req.headers['content-type'] || '';
+    if (req.rawBody && ctype.includes('application/json')) {
+      try { body = JSON.parse(req.rawBody); } catch { return json(400, { error: 'Invalid JSON' }); }
+    } else if (req.rawBody && ctype.includes('application/x-www-form-urlencoded')) body = Object.fromEntries(new URLSearchParams(req.rawBody));
+    if (!route.opts.public) {
+      req.user = auth.userFromRequest(req);
+      if (!req.user) return json(401, { error: 'Please sign in' });
+      // CSRF defence: state-changing API calls must be JSON (browsers can't send that cross-site without CORS).
+      if (req.method !== 'GET' && !ctype.includes('application/json')) return json(415, { error: 'JSON required' });
+    }
+    const out = await route.fn(url.pathname.match(route.re).groups || {}, body, url.searchParams, req);
+    if (out && out.__raw) return reply(out.status, out.body, out.headers);
+    json(200, out ?? { ok: true });
+  } catch (e) {
+    if (!e.status) console.error(e);
+    const msg = e.status ? e.message : 'Internal error: ' + e.message;
+    if (url.pathname.startsWith('/api/')) json(e.status || 500, { error: msg });
+    else reply(e.status || 500, `<p>${String(msg).replace(/</g, '&lt;')}</p>`, { 'Content-Type': 'text/html; charset=utf-8' });
+  }
 });
-if (require.main === module) server.listen(PORT, () => console.log(`HtecBooks running at http://localhost:${PORT}`));
+
+function serveStatic(pathname, reply) {
+  const root = path.join(__dirname, 'public');
+  const file = path.join(root, path.normalize(pathname === '/' ? '/index.html' : pathname));
+  if (!file.startsWith(root + path.sep)) return reply(404, 'Not found');
+  fs.readFile(file, (err, data) => {
+    if (err) return reply(404, 'Not found');
+    reply(200, data, { 'Content-Type': MIME[path.extname(file)] || 'application/octet-stream' });
+  });
+}
+
+if (require.main === module) server.listen(PORT, () => {
+  console.log(`HtecBooks running at http://localhost:${PORT}`);
+  if (process.env.PUBLIC_URL) console.log(`Public address: ${process.env.PUBLIC_URL}`);
+});
 module.exports = { server, db };
+
+// ---------- startup helpers ----------
+// Minimal .env loader: KEY=value lines; real environment variables win.
+function loadEnvFile(file) {
+  if (!fs.existsSync(file)) return;
+  for (const line of fs.readFileSync(file, 'utf8').split(/\r?\n/)) {
+    const m = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*)\s*$/);
+    if (!m || line.trim().startsWith('#')) continue;
+    let v = m[2]; if (/^(['"]).*\1$/.test(v)) v = v.slice(1, -1);
+    if (process.env[m[1]] === undefined) process.env[m[1]] = v;
+  }
+}
+
+// Bring older databases up to the current schema.
+function migrate() {
+  const addColumn = (table, col, def) => {
+    if (!db.prepare(`PRAGMA table_info(${table})`).all().some((c) => c.name === col)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${def}`);
+  };
+  for (const t of ['invoices', 'bills']) addColumn(t, 'imported', 'INTEGER DEFAULT 0');
+  addColumn('invoices', 'public_token', 'TEXT');
+  addColumn('invoices', 'sent_at', 'TEXT');
+  addColumn('payments', 'stripe_ref', 'TEXT');
+  db.exec('CREATE UNIQUE INDEX IF NOT EXISTS ix_pay_stripe ON payments(stripe_ref) WHERE stripe_ref IS NOT NULL');
+  db.exec('CREATE UNIQUE INDEX IF NOT EXISTS ix_inv_token ON invoices(public_token) WHERE public_token IS NOT NULL');
+  if (db.prepare('SELECT COUNT(*) n FROM accounts').get().n && !db.prepare("SELECT 1 FROM accounts WHERE code='1060'").get())
+    db.prepare("INSERT INTO accounts(code,name,type,subtype,system) VALUES ('1060','Stripe Balance','Asset','Bank',1)").run();
+}
 
 // ---------- default chart of accounts ----------
 function seed() {
   if (db.prepare('SELECT COUNT(*) n FROM accounts').get().n) return;
   const coa = [
-    ['1000', 'Checking', 'Asset', 'Bank', 1], ['1010', 'Savings', 'Asset', 'Bank', 0], ['1050', 'Petty Cash', 'Asset', 'Bank', 0],
+    ['1000', 'Checking', 'Asset', 'Bank', 1], ['1010', 'Savings', 'Asset', 'Bank', 0], ['1050', 'Petty Cash', 'Asset', 'Bank', 0], ['1060', 'Stripe Balance', 'Asset', 'Bank', 1],
     ['1200', 'Accounts Receivable', 'Asset', 'Receivable', 1], ['1300', 'Inventory', 'Asset', 'Current', 0],
     ['1500', 'Equipment', 'Asset', 'Fixed', 0], ['1550', 'Accumulated Depreciation', 'Asset', 'Fixed', 0],
     ['2000', 'Accounts Payable', 'Liability', 'Payable', 1], ['2100', 'Credit Card', 'Liability', 'Credit Card', 0],
